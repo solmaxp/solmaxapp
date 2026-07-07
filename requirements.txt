@@ -1,0 +1,3 @@
+streamlit
+pandas
+pyodbc==5.1.0
