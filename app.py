@@ -53,8 +53,6 @@ DEFAULT_COLOR = '#e8daef'
 @st.cache_data(ttl=600)
 def cargar_datos_db():
     try:
-        # CORRECCIÓN TEMPORAL: El JOIN ahora exige que la fecha del registro esté dentro del rango de vigencia del cargo
-        # NOTA: Cambiar 'Fecha_Inicio' y 'Fecha_Fin' si en tu DB se llaman diferente (ej. Desde / Hasta)
         query_principal = """
             SELECT 
                 COALESCE(p.ID_Empleado, ej.ID_Empleado) AS ID_Empleado,
@@ -111,19 +109,39 @@ if df.empty:
     st.warning("No hay datos disponibles para mostrar.")
     st.stop()
 
-# --- FUNCIÓN EXTRACTORA DE HORAS ---
+# --- FUNCIÓN EXTRACTORA DE HORAS (RANGOS DE 30 MINUTOS) ---
 def expandir_horas(row):
     try:
-        def parse_hora(val):
+        def parse_a_minutos(val):
+            if pd.isna(val):
+                return None
             if isinstance(val, datetime.time):
-                return val.hour
-            return int(str(val).split(':')[0])
+                return val.hour * 60 + val.minute
+            if isinstance(val, datetime.timedelta):
+                return int(val.total_seconds() // 60)
+            parts = str(val).strip().split(':')
+            h = int(parts[0])
+            m = int(parts[1]) if len(parts) > 1 else 0
+            return h * 60 + m
 
-        start_h = parse_hora(row['Punch_In'])
-        end_h = parse_hora(row['Punch_Out'])
-        if end_h <= start_h:
-            end_h += 24
-        return [f"{h % 24:02d}:00" for h in range(start_h, end_h)]
+        start_m = parse_a_minutos(row['Punch_In'])
+        end_m = parse_a_minutos(row['Punch_Out'])
+        
+        if start_m is None or end_m is None:
+            return []
+
+        # Manejo de turnos nocturnos que cruzan la medianoche
+        if end_m <= start_m:
+            end_m += 24 * 60
+
+        slots = []
+        curr = (start_m // 30) * 30  # Redondeo al inicio del bloque de 30 min
+        while curr < end_m:
+            h = (curr // 60) % 24
+            m = curr % 60
+            slots.append(f"{h:02d}:{m:02d}")
+            curr += 30
+        return slots
     except:
         return []
 
@@ -203,7 +221,6 @@ with tab_agenda:
 
             pivot_text = df_horario.pivot_table(index='Hora', columns='Dia_Nombre', values='Celda_Texto', aggfunc=lambda x: ' / '.join(set(x)))
             
-            # Prioridad visual: ante superposiciones en la misma hora, prioriza el color de la novedad sobre el verde normal
             def determinar_color_prioritario(colores):
                 colores_validos = [c for c in colores if pd.notna(c) and c != '']
                 if not colores_validos:
@@ -217,7 +234,8 @@ with tab_agenda:
                 index='Hora', columns='Dia_Nombre', values='Color_Celda', aggfunc=determinar_color_prioritario
             )
 
-            horas_dia = [f"{h:02d}:00" for h in range(24)]
+            # RANGOS EN INTERVALOS DE 30 MINUTOS
+            horas_dia = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 30)]
             dias_semana = ['1-Lunes', '2-Martes', '3-Miércoles', '4-Jueves', '5-Viernes', '6-Sábado', '7-Domingo']
             
             pivot_text = pivot_text.reindex(index=horas_dia, columns=dias_semana).fillna('')
@@ -238,7 +256,7 @@ with tab_agenda:
 
             st.subheader(f"📅 Agenda: {entidad_seleccionada} — Semana {semana_seleccionada} ({rango_fechas_str})")
             df_estilizado = pivot_text.style.apply(aplicar_estilos_matriz, axis=None)
-            st.dataframe(df_estilizado, use_container_width=True, height=550)
+            st.dataframe(df_estilizado, use_container_width=True, height=600)
         else:
             st.info("El turno asignado no cuenta con horas configuradas en la tabla de turnos.")
     else:
@@ -276,7 +294,8 @@ with tab_resumen:
         if df_filtrado_fechas.empty:
             st.warning("⏳ No se encontraron datos registrados dentro de este rango de fechas.")
         else:
-            df_filtrado_fechas['Horas_Totales_Fila'] = df_filtrado_fechas.apply(lambda r: len(expandir_horas(r)), axis=1)
+            # Cada bloque generado equivale a 0.5 horas
+            df_filtrado_fechas['Horas_Totales_Fila'] = df_filtrado_fechas.apply(lambda r: len(expandir_horas(r)) * 0.5, axis=1)
             
             def evaluar_es_novedad(r):
                 cargo = str(r['ID_Cargo']).strip() if pd.notna(r['ID_Cargo']) else ''
@@ -363,9 +382,9 @@ with tab_resumen:
                         min_value=0.0,
                         max_value=100.0
                     ),
-                    "Horas Planeadas": st.column_config.NumberColumn("⏱️ Hrs Planeadas", format="%d hrs"),
-                    "Horas Trabajadas": st.column_config.NumberColumn("✅ Hrs Trabajadas", format="%d hrs"),
-                    "Horas de Novedades": st.column_config.NumberColumn("⚠️ Hrs Novedades", format="%d hrs"),
+                    "Horas Planeadas": st.column_config.NumberColumn("⏱️ Hrs Planeadas", format="%.1f hrs"),
+                    "Horas Trabajadas": st.column_config.NumberColumn("✅ Hrs Trabajadas", format="%.1f hrs"),
+                    "Horas de Novedades": st.column_config.NumberColumn("⚠️ Hrs Novedades", format="%.1f hrs"),
                     "Suma Duración Novedad": st.column_config.NumberColumn("⏳ Suma Duración", format="%.1f hrs"),
                     "Cantidad de Novedades": st.column_config.NumberColumn("🚨 Cant. Novedades", format="%d"),
                     "% Horas Trabajadas": st.column_config.ProgressColumn(
