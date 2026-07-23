@@ -36,10 +36,11 @@ def ejecutar_query(query, params=None):
             with st.spinner(f"⏳ El servidor de datos se estaba durmiendo. Despertándolo de forma segura... (Intento {intento + 1}/{intentos_maximos})"):
                 time.sleep(4)
 
-# --- DICCIONARIO DE COLORES PARA NOVEDADES (VISTA AGENDA) ---
+# --- DICCIONARIO DE COLORES PARA NOVEDADES Y FESTIVOS (VISTA AGENDA) ---
 COLOR_MAP = {
     'NORMAL': '#d4edda',   # Verde claro
-    'D001': '#e2e3e5',     # Gris (Descanso)
+    'D001': '#b2ebf2',     # Cyan / Azul claro resaltado (Descanso)
+    'FESTIVO': '#e0cffc',  # Lila / Violeta pastel (Días Festivos)
     'I002': '#f8d7da',     # Rojo claro (Incapacidad)
     'CF003': '#fff3cd',    # Amarillo claro (Calamidad)
     'PNR04': '#ffeeba',    # Naranja (Permiso No Remunerado)
@@ -66,7 +67,9 @@ def cargar_datos_db():
                 ej.ID_Novedad,
                 ve.ID_Cargo,
                 ISNULL(ej.Duracion_Novedad, 0) AS Duracion_Novedad,
-                CASE WHEN p.ID_Empleado IS NULL THEN 1 ELSE 0 END AS Es_Solo_Ejecucion
+                CASE WHEN p.ID_Empleado IS NULL THEN 1 ELSE 0 END AS Es_Solo_Ejecucion,
+                f.Festivo,
+                CASE WHEN f.Fecha IS NOT NULL THEN 1 ELSE 0 END AS Es_Festivo
             FROM Programacion p
             LEFT JOIN N_Empleados e ON TRIM(p.ID_Empleado) = TRIM(e.ID_Empleado)
             LEFT JOIN N_Unidades u ON TRIM(p.ID_Unidad) = TRIM(u.ID_Unidad)
@@ -78,9 +81,10 @@ def cargar_datos_db():
             LEFT JOIN N_Turnos t_ej ON TRIM(ej.ID_Turno) = TRIM(t_ej.ID_Turno)
             LEFT JOIN N_Empleados e_ej ON TRIM(ej.ID_Empleado) = TRIM(e_ej.ID_Empleado)
             LEFT JOIN N_Unidades u_ej ON TRIM(ej.ID_Unidad) = TRIM(u_ej.ID_Unidad)
-            LEFT JOIN Vigencia_Empleados ve ON TRIM(ve.ID_Empleado) = TRIM(COALESCE(p.ID_Empleado, ej.ID_Empleado))
+            LEFT JOIN Vigencia_Empleados ve ON TRIM(ve.ID_Empleado) = TRIM(COALESCE(p.Fecha, ej.Fecha))
                                         AND COALESCE(p.Fecha, ej.Fecha) >= ve.Fecha_Ingreso
                                         AND (ve.Fecha_Salida IS NULL OR COALESCE(p.Fecha, ej.Fecha) <= ve.Fecha_Salida)
+            LEFT JOIN dbo.Festivos f ON COALESCE(p.Fecha, ej.Fecha) = f.Fecha
             WHERE p.ID_Empleado IS NOT NULL OR TRIM(ve.ID_Cargo) = 'OV001'
         """
         df_completo = ejecutar_query(query_principal)
@@ -130,12 +134,11 @@ def expandir_horas(row):
         if start_m is None or end_m is None:
             return []
 
-        # Manejo de turnos nocturnos que cruzan la medianoche
         if end_m <= start_m:
             end_m += 24 * 60
 
         slots = []
-        curr = (start_m // 30) * 30  # Redondeo al inicio del bloque de 30 min
+        curr = (start_m // 30) * 30
         while curr < end_m:
             h = (curr // 60) % 24
             m = curr % 60
@@ -206,6 +209,8 @@ with tab_agenda:
                 texto = str(row[col_a_mostrar])
                 if pd.notna(row['ID_Novedad']) and str(row['ID_Novedad']).strip() != '':
                     texto += f" [{row['ID_Novedad'].strip()}]"
+                if row.get('Es_Festivo', 0) == 1 and pd.notna(row.get('Festivo')):
+                    texto += f" [🎉 {row['Festivo']}]"
                 return texto
 
             df_horario['Celda_Texto'] = df_horario.apply(construir_celda, axis=1)
@@ -213,9 +218,21 @@ with tab_agenda:
             def asignar_color_celda(r):
                 cargo = str(r['ID_Cargo']).strip() if pd.notna(r['ID_Cargo']) else ''
                 nov = str(r['ID_Novedad']).strip() if pd.notna(r['ID_Novedad']) else ''
+                es_festivo = r.get('Es_Festivo', 0) == 1
+
+                # 1. Si hay una novedad explícita distinta a NORMAL (ej: D001, I002, etc.)
+                if nov != '' and nov != 'NORMAL':
+                    return COLOR_MAP.get(nov, DEFAULT_COLOR)
+                
+                # 2. Si es día festivo
+                if es_festivo:
+                    return COLOR_MAP['FESTIVO']
+
+                # 3. Trabajo regular u Operativo Festivo
                 if cargo == 'OV001' and nov == 'AS001':
                     return COLOR_MAP['NORMAL']
-                return COLOR_MAP.get(nov, DEFAULT_COLOR) if nov != '' else COLOR_MAP['NORMAL']
+                    
+                return COLOR_MAP['NORMAL']
 
             df_horario['Color_Celda'] = df_horario.apply(asignar_color_celda, axis=1)
 
@@ -294,7 +311,6 @@ with tab_resumen:
         if df_filtrado_fechas.empty:
             st.warning("⏳ No se encontraron datos registrados dentro de este rango de fechas.")
         else:
-            # Cada bloque generado equivale a 0.5 horas
             df_filtrado_fechas['Horas_Totales_Fila'] = df_filtrado_fechas.apply(lambda r: len(expandir_horas(r)) * 0.5, axis=1)
             
             def evaluar_es_novedad(r):
@@ -377,7 +393,7 @@ with tab_resumen:
                     col_label: st.column_config.TextColumn(f"👤 {col_label}" if col_label == "Trabajador" else f"🏢 {col_label}", width="medium"),
                     "% Aporte": st.column_config.ProgressColumn(
                         "📈 % Aporte (vs Total)",
-                        help="Porcentaje de aporte que representan las horas trabajadas de este registro sobre el total global de la operación.",
+                        help="Porcentaje de aporte que representan las horas trabajadas sobre el total global de la operación.",
                         format="%.1f%%",
                         min_value=0.0,
                         max_value=100.0
@@ -400,11 +416,15 @@ with tab_resumen:
                 height=500
             )
 
-# --- LEYENDA DINÁMICA GLOBAL DE NOVEDADES ---
+# --- LEYENDA DINÁMICA GLOBAL DE NOVEDADES Y FESTIVOS ---
 st.markdown("---")
 st.markdown("### 🎨 Código de Colores y Referencia de Novedades")
 columnas_leyenda = st.columns(4)
-lista_leyenda = [('NORMAL', 'Programación Normal (Sin Novedad)')]
+
+lista_leyenda = [
+    ('NORMAL', 'Programación Normal (Sin Novedad)'),
+    ('FESTIVO', 'Día Festivo (Colombia)')
+]
 for r in df_novedades.itertuples():
     lista_leyenda.append((str(r.ID_Novedad).strip(), str(r.Novedad_Desc)))
 
