@@ -81,7 +81,7 @@ def cargar_datos_db():
             LEFT JOIN N_Turnos t_ej ON TRIM(ej.ID_Turno) = TRIM(t_ej.ID_Turno)
             LEFT JOIN N_Empleados e_ej ON TRIM(ej.ID_Empleado) = TRIM(e_ej.ID_Empleado)
             LEFT JOIN N_Unidades u_ej ON TRIM(ej.ID_Unidad) = TRIM(u_ej.ID_Unidad)
-            LEFT JOIN Vigencia_Empleados ve ON TRIM(ve.ID_Empleado) = TRIM(COALESCE(p.Fecha, ej.Fecha))
+            LEFT JOIN Vigencia_Empleados ve ON TRIM(ve.ID_Empleado) = TRIM(COALESCE(p.ID_Empleado, ej.ID_Empleado))
                                         AND COALESCE(p.Fecha, ej.Fecha) >= ve.Fecha_Ingreso
                                         AND (ve.Fecha_Salida IS NULL OR COALESCE(p.Fecha, ej.Fecha) <= ve.Fecha_Salida)
             LEFT JOIN dbo.Festivos f ON COALESCE(p.Fecha, ej.Fecha) = f.Fecha
