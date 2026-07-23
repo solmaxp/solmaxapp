@@ -36,10 +36,10 @@ def ejecutar_query(query, params=None):
             with st.spinner(f"⏳ El servidor de datos se estaba durmiendo. Despertándolo de forma segura... (Intento {intento + 1}/{intentos_maximos})"):
                 time.sleep(4)
 
-# --- DICCIONARIO DE COLORES PARA NOVEDADES Y FESTIVOS (VISTA AGENDA) ---
+# --- DICCIONARIO DE COLORES PARA NOVEDADES Y FESTIVOS ---
 COLOR_MAP = {
     'NORMAL': '#d4edda',   # Verde claro
-    'D001': '#b2ebf2',     # Cyan / Azul claro resaltado (Descanso)
+    'D001': '#b2ebf2',     # Cyan / Azul claro (Descanso)
     'FESTIVO': '#e0cffc',  # Lila / Violeta pastel (Días Festivos)
     'I002': '#f8d7da',     # Rojo claro (Incapacidad)
     'CF003': '#fff3cd',    # Amarillo claro (Calamidad)
@@ -91,7 +91,10 @@ def cargar_datos_db():
         
         query_novedades = "SELECT ID_Novedad, Novedad_Desc FROM N_Novedades"
         df_nov = ejecutar_query(query_novedades)
-        
+
+        query_festivos = "SELECT Fecha, Festivo FROM dbo.Festivos"
+        df_festivos = ejecutar_query(query_festivos)
+
         if not df_completo.empty:
             df_completo['Fecha'] = pd.to_datetime(df_completo['Fecha'])
             df_completo['Año'] = df_completo['Fecha'].dt.year
@@ -100,24 +103,27 @@ def cargar_datos_db():
                 'Monday': '1-Lunes', 'Tuesday': '2-Martes', 'Wednesday': '3-Miércoles',
                 'Thursday': '4-Jueves', 'Friday': '5-Viernes', 'Saturday': '6-Sábado', 'Sunday': '7-Domingo'
             })
+
+        if not df_festivos.empty:
+            df_festivos['Fecha'] = pd.to_datetime(df_festivos['Fecha']).dt.date
         
-        return df_completo, df_nov
+        return df_completo, df_nov, df_festivos
     except Exception as e:
         st.error(f"⚠️ Error al procesar datos: {e}")
-        return pd.DataFrame(), pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
 # Cargar la información global
-df, df_novedades = cargar_datos_db()
+df, df_novedades, df_festivos = cargar_datos_db()
 
 if df.empty:
     st.warning("No hay datos disponibles para mostrar.")
     st.stop()
 
-# --- FUNCIÓN EXTRACTORA DE HORAS (RANGOS DE 30 MINUTOS) ---
+# --- FUNCIÓN EXTRACTORA DE HORAS (INTERVALOS DE 30 MINUTOS) ---
 def expandir_horas(row):
     try:
         def parse_a_minutos(val):
-            if pd.isna(val):
+            if pd.isna(val) or val is None or str(val).strip() == '':
                 return None
             if isinstance(val, datetime.time):
                 return val.hour * 60 + val.minute
@@ -128,9 +134,15 @@ def expandir_horas(row):
             m = int(parts[1]) if len(parts) > 1 else 0
             return h * 60 + m
 
-        start_m = parse_a_minutos(row['Punch_In'])
-        end_m = parse_a_minutos(row['Punch_Out'])
-        
+        start_m = parse_a_minutos(row.get('Punch_In'))
+        end_m = parse_a_minutos(row.get('Punch_Out'))
+        nov = str(row.get('ID_Novedad')).strip() if pd.notna(row.get('ID_Novedad')) else ''
+
+        # Si hay novedad y no tiene horas marcadas (ej. D001, VA006), expandir a todo el día
+        if (start_m is None or end_m is None) and nov != '':
+            start_m = 0
+            end_m = 24 * 60
+
         if start_m is None or end_m is None:
             return []
 
@@ -193,6 +205,31 @@ with tab_agenda:
         df_filtrado = df_semana[df_semana['Unidad_Desc'] == entidad_seleccionada]
         col_a_mostrar = 'Empleado_Nam'
 
+    # MAPEO DE FECHAS Y FESTIVOS DE LA SEMANA SELECCIONADA
+    horas_dia = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 30)]
+    dias_semana_keys = ['1-Lunes', '2-Martes', '3-Miércoles', '4-Jueves', '5-Viernes', '6-Sábado', '7-Domingo']
+    
+    mapa_dias = {}
+    for idx_dia, key_dia in enumerate(dias_semana_keys, start=1):
+        try:
+            fecha_i = datetime.date.fromisocalendar(int(ano_seleccionado), int(semana_seleccionada), idx_dia)
+        except:
+            fecha_i = None
+            
+        es_fest = False
+        nom_fest = ''
+        if fecha_i and not df_festivos.empty:
+            fest_match = df_festivos[df_festivos['Fecha'] == fecha_i]
+            if not fest_match.empty:
+                es_fest = True
+                nom_fest = fest_match['Festivo'].iloc[0]
+                
+        mapa_dias[key_dia] = {
+            'fecha': fecha_i,
+            'es_festivo': es_fest,
+            'nombre_festivo': nom_fest
+        }
+
     try:
         fecha_lunes = datetime.date.fromisocalendar(int(ano_seleccionado), int(semana_seleccionada), 1)
         fecha_domingo = datetime.date.fromisocalendar(int(ano_seleccionado), int(semana_seleccionada), 7)
@@ -200,84 +237,73 @@ with tab_agenda:
     except:
         rango_fechas_str = "Rango no disponible"
 
+    # INICIALIZACIÓN DE MATRICES (TEXTO Y COLOR) CON FESTIVOS PRE-CARGADOS
+    pivot_text = pd.DataFrame('', index=horas_dia, columns=dias_semana_keys)
+    pivot_color = pd.DataFrame('', index=horas_dia, columns=dias_semana_keys)
+
+    # 1. Colorear Días Festivos completos por defecto
+    for k_dia in dias_semana_keys:
+        if mapa_dias[k_dia]['es_festivo']:
+            pivot_color[k_dia] = COLOR_MAP['FESTIVO']
+
+    # 2. Si hay asignaciones en la semana para la entidad seleccionada
     if not df_filtrado.empty:
         df_filtrado['Hora'] = df_filtrado.apply(expandir_horas, axis=1)
         df_horario = df_filtrado.explode('Hora').dropna(subset=['Hora'])
 
-        if not df_horario.empty:
-            def construir_celda(row):
-                texto = str(row[col_a_mostrar])
-                if pd.notna(row['ID_Novedad']) and str(row['ID_Novedad']).strip() != '':
-                    texto += f" [{row['ID_Novedad'].strip()}]"
-                if row.get('Es_Festivo', 0) == 1 and pd.notna(row.get('Festivo')):
-                    texto += f" [🎉 {row['Festivo']}]"
-                return texto
-
-            df_horario['Celda_Texto'] = df_horario.apply(construir_celda, axis=1)
+        for row in df_horario.itertuples():
+            h = getattr(row, 'Hora')
+            d = getattr(row, 'Dia_Nombre')
             
-            def asignar_color_celda(r):
-                cargo = str(r['ID_Cargo']).strip() if pd.notna(r['ID_Cargo']) else ''
-                nov = str(r['ID_Novedad']).strip() if pd.notna(r['ID_Novedad']) else ''
-                es_festivo = r.get('Es_Festivo', 0) == 1
-
-                # 1. Si hay una novedad explícita distinta a NORMAL (ej: D001, I002, etc.)
-                if nov != '' and nov != 'NORMAL':
-                    return COLOR_MAP.get(nov, DEFAULT_COLOR)
+            if h in pivot_text.index and d in pivot_text.columns:
+                val_m = str(getattr(row, col_a_mostrar))
+                nov = str(getattr(row, 'ID_Novedad')).strip() if pd.notna(getattr(row, 'ID_Novedad')) else ''
+                cargo = str(getattr(row, 'ID_Cargo')).strip() if pd.notna(getattr(row, 'ID_Cargo')) else ''
                 
-                # 2. Si es día festivo
-                if es_festivo:
-                    return COLOR_MAP['FESTIVO']
+                # Texto de celda
+                txt_celda = val_m + (f" [{nov}]" if nov != '' else '')
+                if pivot_text.loc[h, d] == '':
+                    pivot_text.loc[h, d] = txt_celda
+                elif txt_celda not in pivot_text.loc[h, d]:
+                    pivot_text.loc[h, d] += ' / ' + txt_celda
 
-                # 3. Trabajo regular u Operativo Festivo
-                if cargo == 'OV001' and nov == 'AS001':
-                    return COLOR_MAP['NORMAL']
-                    
-                return COLOR_MAP['NORMAL']
+                # Color de celda
+                if nov != '' and nov != 'NORMAL':
+                    pivot_color.loc[h, d] = COLOR_MAP.get(nov, DEFAULT_COLOR)
+                elif mapa_dias[d]['es_festivo']:
+                    pivot_color.loc[h, d] = COLOR_MAP['FESTIVO']
+                elif cargo == 'OV001' and nov == 'AS001':
+                    pivot_color.loc[h, d] = COLOR_MAP['NORMAL']
+                else:
+                    pivot_color.loc[h, d] = COLOR_MAP['NORMAL']
 
-            df_horario['Color_Celda'] = df_horario.apply(asignar_color_celda, axis=1)
-
-            pivot_text = df_horario.pivot_table(index='Hora', columns='Dia_Nombre', values='Celda_Texto', aggfunc=lambda x: ' / '.join(set(x)))
-            
-            def determinar_color_prioritario(colores):
-                colores_validos = [c for c in colores if pd.notna(c) and c != '']
-                if not colores_validos:
-                    return COLOR_MAP['NORMAL']
-                for color in colores_validos:
-                    if color != COLOR_MAP['NORMAL']:
-                        return color
-                return colores_validos[0]
-
-            pivot_color = df_horario.pivot_table(
-                index='Hora', columns='Dia_Nombre', values='Color_Celda', aggfunc=determinar_color_prioritario
-            )
-
-            # RANGOS EN INTERVALOS DE 30 MINUTOS
-            horas_dia = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 30)]
-            dias_semana = ['1-Lunes', '2-Martes', '3-Miércoles', '4-Jueves', '5-Viernes', '6-Sábado', '7-Domingo']
-            
-            pivot_text = pivot_text.reindex(index=horas_dia, columns=dias_semana).fillna('')
-            pivot_color = pivot_color.reindex(index=horas_dia, columns=dias_semana).fillna('')
-
-            columnas_limpias = [c.split('-')[1] for c in pivot_text.columns]
-            pivot_text.columns = columnas_limpias
-            pivot_color.columns = columnas_limpias
-
-            def aplicar_estilos_matriz(x):
-                styles = pd.DataFrame('', index=x.index, columns=x.columns)
-                for col in x.columns:
-                    if col in pivot_color.columns:
-                        styles[col] = pivot_color[col].apply(
-                            lambda color: f'background-color: {color}; color: #222; font-weight: bold;' if color else ''
-                        )
-                return styles
-
-            st.subheader(f"📅 Agenda: {entidad_seleccionada} — Semana {semana_seleccionada} ({rango_fechas_str})")
-            df_estilizado = pivot_text.style.apply(aplicar_estilos_matriz, axis=None)
-            st.dataframe(df_estilizado, use_container_width=True, height=600)
+    # PREPARAR NOMBRES DE COLUMNA DE ENCABEZADO CON FECHA Y FESTIVOS
+    columnas_encabezado = []
+    for k_dia in dias_semana_keys:
+        info = mapa_dias[k_dia]
+        nombre_solo = k_dia.split('-')[1]
+        fecha_str = info['fecha'].strftime('%d/%m') if info['fecha'] else ''
+        
+        if info['es_festivo']:
+            nom_f = f" 🎉 ({info['nombre_festivo']})" if info['nombre_festivo'] else " 🎉 Festivo"
+            columnas_encabezado.append(f"{nombre_solo} {fecha_str}{nom_f}")
         else:
-            st.info("El turno asignado no cuenta con horas configuradas en la tabla de turnos.")
-    else:
-        st.warning("No se encontraron registros de asignación para los filtros seleccionados.")
+            columnas_encabezado.append(f"{nombre_solo} {fecha_str}")
+
+    pivot_text.columns = columnas_encabezado
+    pivot_color.columns = columnas_encabezado
+
+    def aplicar_estilos_matriz(x):
+        styles = pd.DataFrame('', index=x.index, columns=x.columns)
+        for col in x.columns:
+            styles[col] = pivot_color[col].apply(
+                lambda color: f'background-color: {color}; color: #111; font-weight: bold;' if color else ''
+            )
+        return styles
+
+    st.subheader(f"📅 Agenda: {entidad_seleccionada} — Semana {semana_seleccionada} ({rango_fechas_str})")
+    df_estilizado = pivot_text.style.apply(aplicar_estilos_matriz, axis=None)
+    st.dataframe(df_estilizado, use_container_width=True, height=600)
 
     st.sidebar.markdown("---")
     if st.sidebar.button("🔄 Sincronizar / Refrescar Datos", use_container_width=True):
